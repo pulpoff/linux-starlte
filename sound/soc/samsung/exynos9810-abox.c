@@ -476,6 +476,17 @@ static bool aud_power_cycle;
 module_param(aud_power_cycle, bool, 0644);
 MODULE_PARM_DESC(aud_power_cycle, "Firmware mode: power the AUD block off and on after Calliope, so that it can boot again (default 0: one boot per power-up)");
 
+/*
+ * The fallback, if the block does not power down under a core held off
+ * ("AUD block did not power off"): at stop, the cycle with the core still
+ * idle in WFI, as ztOS does it. The domain stays attached, SysMMU_AUD's
+ * fault interrupt masked meanwhile; the core is held off and the domain
+ * detached once the block is back.
+ */
+static bool aud_cycle_wfi;
+module_param(aud_cycle_wfi, bool, 0644);
+MODULE_PARM_DESC(aud_cycle_wfi, "Firmware mode: with aud_power_cycle, power-cycle the AUD block with Calliope in WFI (default 0: held off first)");
+
 struct abox_dma {
 	struct abox *abox;
 	void __iomem *base;
@@ -581,11 +592,13 @@ struct abox {
 	/* SysMMU_AUD: NULL keeps the DMA API's default domain (or none) */
 	struct device *sysmmu;		/* held runtime-active while bound */
 	void __iomem *sysmmu_ctrl;	/* its MMU_CTRL, only read */
+	int sysmmu_irq;			/* its fault interrupt (exynos-iommu's) */
 
 	/* the AUD block's power cycle (aud_power_cycle) */
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *pins_default, *pins_sleep;
 	bool aud_dead;			/* it did not come back: left alone */
+	struct mutex aud_mutex;		/* held while it may be off */
 	unsigned int aud_cycles;
 	struct iommu_domain *domain;
 	bool attached;
@@ -1444,7 +1457,8 @@ static ssize_t regs_show(struct device *dev, struct device_attribute *attr,
 	struct abox *abox = dev_get_drvdata(dev);
 	int i, n = 0;
 
-	if (READ_ONCE(abox->aud_dead))
+	guard(mutex)(&abox->aud_mutex);
+	if (abox->aud_dead)
 		return -EIO;	/* the AUD block is off */
 
 	for (i = 0; i < ARRAY_SIZE(abox_dump_regs); i++)
@@ -1825,6 +1839,9 @@ static int abox_sysmmu_hold(struct abox *abox)
 	if (!pdev)
 		return dev_err_probe(dev, -ENODEV, "no SysMMU device\n");
 	abox->sysmmu = &pdev->dev;
+
+	/* its fault interrupt, masked only for aud_cycle_wfi */
+	abox->sysmmu_irq = platform_get_irq_optional(pdev, 0);
 
 	/* its MMU_CTRL, read back before Calliope is let go (exynos-iommu's) */
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
@@ -2542,21 +2559,33 @@ static void __iomem *abox_aud_reg(struct abox *abox, int i)
 	       abox_aud_saved[i].reg;
 }
 
-/* the caller has DRAM access off and its DMAs stopped (abox_fw_dmas_off()) */
-static int abox_aud_power_cycle(struct abox *abox)
+/*
+ * The caller has DRAM access off and its DMAs stopped (abox_fw_dmas_off()).
+ * @wfi (aud_cycle_wfi): the core idle in WFI, not held off, and the domain
+ * attached: the A-Box GIC and interrupt off and SysMMU_AUD's fault interrupt
+ * masked first; once the block is back the core held off, then the domain
+ * detached and the fault interrupt unmasked.
+ */
+static int abox_aud_power_cycle(struct abox *abox, bool wfi)
 {
 	unsigned long tzpc = abox->sysreg_phys + SYSREG_AUD_TZPC;
-	u32 saved[ARRAY_SIZE(abox_aud_saved)], st = 0;
+	u32 saved[ARRAY_SIZE(abox_aud_saved)], st = 0, stby = 0;
 	struct arm_smccc_res res;
 	bool off;
 	int i, ret;
 
-	if (!abox->cmu || !abox->pins_sleep) {
-		dev_err(abox->dev, "no AUD power cycle without samsung,cmu-bringup and a \"sleep\" pin state\n");
+	if (!abox->cmu || !abox->pins_sleep || (wfi && abox->sysmmu_irq <= 0)) {
+		dev_err(abox->dev, "no AUD power cycle without samsung,cmu-bringup, a \"sleep\" pin state%s\n",
+			wfi ? " and SysMMU_AUD's interrupt" : "");
 		return -ENODEV;
 	}
 	regmap_read(abox->pmu, PMU_ABOX_CPU_STATUS, &st);
-	if (abox->fw.core_maybe_on || (st & PMU_ABOX_CPU_STATUS_ON)) {
+	regmap_read(abox->pmu, PMU_ABOX_CPU_STANDBY, &stby);
+	if (wfi && !(stby & PMU_ABOX_CPU_STANDBY_WFI)) {
+		dev_err(abox->dev, "Calliope not in WFI: no AUD power cycle\n");
+		return -EBUSY;
+	}
+	if (!wfi && (abox->fw.core_maybe_on || (st & PMU_ABOX_CPU_STATUS_ON))) {
 		dev_err(abox->dev, "Calliope not confirmed off: no AUD power cycle\n");
 		return -EBUSY;
 	}
@@ -2570,14 +2599,24 @@ static int abox_aud_power_cycle(struct abox *abox)
 	for (i = 0; i < ARRAY_SIZE(abox_aud_saved); i++)
 		saved[i] = readl(abox_aud_reg(abox, i)) & abox_aud_saved[i].mask;
 
+	/* debugfs and sysfs read nothing of the block until it is back */
+	mutex_lock(&abox->aud_mutex);
 	/* 1: the pins idle (stock abox_disable) */
 	pinctrl_select_state(abox->pinctrl, abox->pins_sleep);
-	/* 2: the A-Box interrupt off, a running handler waited for */
-	abox_fw_irq_on(abox, false);
-	/* 3: the domain detached: exynos-iommu disables SysMMU_AUD */
-	abox_domain_detach(abox);
-	/* 4: the A-Box GIC off (ztOS dsp_recover) */
-	writel(0, abox->gicd + ABOX_GICD_CTLR);
+	if (wfi) {
+		/* the GIC off first: nothing wakes the core from WFI */
+		writel(0, abox->gicd + ABOX_GICD_CTLR);
+		abox_fw_irq_on(abox, false);
+		/* the domain kept: its fault interrupt masked, a handler waited for */
+		disable_irq(abox->sysmmu_irq);
+	} else {
+		/* 2: the A-Box interrupt off, a running handler waited for */
+		abox_fw_irq_on(abox, false);
+		/* 3: the domain detached: exynos-iommu disables SysMMU_AUD */
+		abox_domain_detach(abox);
+		/* 4: the A-Box GIC off (ztOS dsp_recover) */
+		writel(0, abox->gicd + ABOX_GICD_CTLR);
+	}
 
 	/* 5 */
 	arm_smccc_smc(ABOX_SMC_PD_ONOFF, ABOX_PD_SAVE, tzpc, 0, 0, 0, 0, 0, &res);
@@ -2589,17 +2628,19 @@ static int abox_aud_power_cycle(struct abox *abox)
 		goto pins;
 	}
 
-	/* 6: off, the core held off meanwhile, on */
+	/* 6: off, the core held off meanwhile (not with @wfi), on */
 	regmap_update_bits(abox->pmu, PMU_AUD_CONFIGURATION, PMU_AUD_LOCAL_PWR, 0);
 	off = !regmap_read_poll_timeout(abox->pmu, PMU_AUD_STATUS, st,
 					!(st & PMU_AUD_STATUS_ON), 10, 10000);
 	if (!off)
 		dev_err(abox->dev, "AUD block did not power off (status %#x)\n", st);
-	/* the core held off while the block is off: it stays off after */
-	regmap_update_bits(abox->pmu, PMU_ABOX_CPU_OPTION,
-			   PMU_ABOX_CPU_OPTION_ENABLE, 0);
-	regmap_update_bits(abox->pmu, PMU_ABOX_CPU_CONFIGURATION,
-			   PMU_ABOX_CPU_LOCAL_PWR_CFG, 0);
+	if (!wfi) {
+		/* the core held off while the block is off: it stays off */
+		regmap_update_bits(abox->pmu, PMU_ABOX_CPU_OPTION,
+				   PMU_ABOX_CPU_OPTION_ENABLE, 0);
+		regmap_update_bits(abox->pmu, PMU_ABOX_CPU_CONFIGURATION,
+				   PMU_ABOX_CPU_LOCAL_PWR_CFG, 0);
+	}
 
 	regmap_update_bits(abox->pmu, PMU_AUD_CONFIGURATION, PMU_AUD_LOCAL_PWR,
 			   PMU_AUD_LOCAL_PWR);
@@ -2609,8 +2650,12 @@ static int abox_aud_power_cycle(struct abox *abox)
 		abox->aud_dead = true;
 		dev_crit(abox->dev, "AUD block did not power on (status %#x): the A-Box is left alone\n",
 			 st);
+		mutex_unlock(&abox->aud_mutex);
 		return -EIO;
 	}
+	/* @wfi: the core held off as soon as the block is back */
+	if (wfi && abox_fw_core_off(abox))
+		dev_err(abox->dev, "Calliope not confirmed off after the cycle\n");
 	/* 7 */
 	arm_smccc_smc(ABOX_SMC_PD_ONOFF, ABOX_PD_RESTORE, tzpc, 0, 0, 0, 0, 0,
 		      &res);
@@ -2619,6 +2664,7 @@ static int abox_aud_power_cycle(struct abox *abox)
 		abox->aud_dead = true;
 		dev_crit(abox->dev, "AUD TZPC not restored (%#lx): the A-Box is left alone\n",
 			 res.a0);
+		mutex_unlock(&abox->aud_mutex);
 		return -EIO;
 	}
 
@@ -2651,6 +2697,13 @@ static int abox_aud_power_cycle(struct abox *abox)
 pins:
 	/* 9: the pins back (stock abox_enable) */
 	pinctrl_select_state(abox->pinctrl, abox->pins_default);
+	if (wfi) {
+		/* the core confirmed off: the domain detached, then unmasked */
+		if (!abox->fw.core_maybe_on)
+			abox_domain_detach(abox);
+		enable_irq(abox->sysmmu_irq);
+	}
+	mutex_unlock(&abox->aud_mutex);
 	return ret;
 }
 
@@ -2714,6 +2767,20 @@ static void abox_fw_stop(struct abox *abox)
 	writel(0, abox->sfr + ABOX_SYSPOWER_CTRL);
 	regmap_update_bits(abox->pmu, PMU_GPIO_MODE_ABOX_SYS_PWR_REG,
 			   PMU_GPIO_MODE_ABOX, PMU_GPIO_MODE_ABOX);
+	/* aud_cycle_wfi: the cycle with the core still in WFI */
+	if (idle && (st & PMU_ABOX_CPU_STATUS_ON) && fw->aud_used &&
+	    READ_ONCE(aud_power_cycle) && READ_ONCE(aud_cycle_wfi)) {
+		if (!abox_aud_claim(abox))
+			dev_info(abox->dev, "streams open: the AUD block is power-cycled at the next boot\n");
+		else if (!abox_aud_power_cycle(abox, true))
+			fw->aud_used = false;
+		if (abox->aud_dead) {
+			abox_fw_irq_on(abox, false);
+			abox_fw_gear_release(abox);
+			abox_fw_set_state(abox, ABOX_FW_STUCK);
+			return;
+		}
+	}
 	abox_fw_core_off(abox);
 	if (!idle)
 		fw->core_maybe_on = true;
@@ -2726,7 +2793,7 @@ static void abox_fw_stop(struct abox *abox)
 		if (fw->aud_used && READ_ONCE(aud_power_cycle)) {
 			if (!abox_aud_claim(abox))
 				dev_info(abox->dev, "streams open: the AUD block is power-cycled at the next boot\n");
-			else if (!abox_aud_power_cycle(abox))
+			else if (!abox_aud_power_cycle(abox, false))
 				fw->aud_used = false;
 			if (abox->aud_dead) {
 				abox_fw_set_state(abox, ABOX_FW_STUCK);
@@ -2888,7 +2955,7 @@ static int abox_fw_boot(struct abox *abox)
 		abox_fw_dmas_off(abox);
 		writel(0, abox->sfr + ABOX_SYSPOWER_CTRL);
 		abox_fw_save(abox);
-		ret = abox_aud_power_cycle(abox);
+		ret = abox_aud_power_cycle(abox, false);
 		if (!abox->aud_dead)
 			abox_fw_restore(abox);
 		if (ret)
@@ -3319,8 +3386,11 @@ static int abox_fw_show(struct seq_file *s, void *unused)
 		   abox->aud_cycles, aud_power_cycle ? "on" : "off",
 		   fw->aud_used ? ", Calliope has run since it powered up" : "");
 	/* nothing of the block read while it is off */
-	if (abox->aud_dead)
+	mutex_lock(&abox->aud_mutex);
+	if (abox->aud_dead) {
+		mutex_unlock(&abox->aud_mutex);
 		goto log;
+	}
 	hz = abox_fw_cpu_rate(abox, &exact);
 	seq_printf(s, "cpu clock: %lu Hz%s (PLL_AUD %lu Hz; CMU_AUD 0x100 %#x 0x1000 %#x 0x1014 %#x 0x1820 %#x)\n",
 		   hz, exact ? "" : " (inexact)", abox_pll_aud_rate(fw->cmu),
@@ -3338,6 +3408,7 @@ static int abox_fw_show(struct seq_file *s, void *unused)
 	seq_printf(s, "sfr: syspower_ctrl %#x status %#x\n",
 		   readl(abox->sfr + ABOX_SYSPOWER_CTRL),
 		   readl(abox->sfr + ABOX_SYSPOWER_STATUS));
+	mutex_unlock(&abox->aud_mutex);
 
 log:
 	spin_lock_irqsave(&fw->rx_lock, flags);
@@ -3579,6 +3650,7 @@ static int abox_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	abox->dev = dev;
 	spin_lock_init(&abox->lock);
+	mutex_init(&abox->aud_mutex);
 	platform_set_drvdata(pdev, abox);
 
 	/* The A-Box DMA address registers are 32 bit wide */
