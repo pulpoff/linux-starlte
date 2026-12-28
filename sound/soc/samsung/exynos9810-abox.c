@@ -420,6 +420,11 @@
 					 ABOX_SPUM_ASRC(2))
 
 #define ABOX_NUM_UAIF			4
+#define ABOX_DAI_CALL_REC		ABOX_NUM_UAIF	/* "Call Record": no UAIF */
+#define ABOX_REC_RATE			48000
+#define ABOX_REC_TICK_NS		(1 * NSEC_PER_MSEC)
+#define ABOX_REC_FIFO			4096	/* samples a side, a power of two */
+#define ABOX_REC_BUF			SZ_64K
 #define ABOX_NUM_RDMA			8
 #define ABOX_NUM_WDMA			5
 
@@ -495,6 +500,13 @@ MODULE_PARM_DESC(aud_power_cycle, "Firmware mode: power the AUD block off and on
 static bool aud_cycle_wfi;
 module_param(aud_cycle_wfi, bool, 0644);
 MODULE_PARM_DESC(aud_cycle_wfi, "Firmware mode: with aud_power_cycle, power-cycle the AUD block with Calliope in WFI (default 0: held off first)");
+
+static uint rec_near_q8 = 256;
+module_param(rec_near_q8, uint, 0644);
+MODULE_PARM_DESC(rec_near_q8, "\"Call Record\": this phone's side (left), in 1/256");
+static uint rec_far_q8 = 256;
+module_param(rec_far_q8, uint, 0644);
+MODULE_PARM_DESC(rec_far_q8, "\"Call Record\": the other side (right), in 1/256");
 
 struct abox_dma {
 	struct abox *abox;
@@ -627,6 +639,44 @@ struct abox {
 	int irq;
 	struct resource vss, vparam;
 	struct abox_fw fw;
+
+	/*
+	 * "Call Record": both sides of a call for a sound server (the UCM
+	 * Voice Call verb's "Capture Voice"), read from the call's own
+	 * buffers in abox_rmem, which Calliope's RDMA4 (what the call plays:
+	 * the other side) and WDMA2 (the mics, as they go to the CP) run in.
+	 * Nothing of the A-Box is written for it. A 1 ms timer takes what each
+	 * DMA has moved since its last look (RDMA4 to the end of the period it
+	 * plays, which Calliope has filled; WDMA2 up to its position) into a
+	 * FIFO of its own, and the PCM is paced by the clock at 48 kHz: this
+	 * phone left (WDMA2's first channel), the other side right (RDMA4's
+	 * louder channel). A FIFO that runs dry gives silence until it has
+	 * filled up again; one that runs over (WDMA2 with "Call Mic Clock
+	 * Divider" below 16) is cut back. A look too late to trust a ring's
+	 * position (half its time) starts it again from where its DMA is.
+	 * The DMAs' registers are read only while the call is up (call, under
+	 * lock): from "hangup" on, silence at 48 kHz.
+	 */
+	struct abox_rec {
+		struct snd_pcm_substream *substream;
+		struct hrtimer timer;
+		spinlock_t lock;	/* call against hangup */
+		bool call;
+		u8 seen;		/* rings reported this call, a bit each */
+		ktime_t last;		/* the PCM written up to here */
+		unsigned int pos;	/* bytes into the PCM buffer */
+		unsigned int acc;	/* bytes since the last period */
+		struct abox_rec_side {
+			u32 rd;		/* bytes into the ring; U32_MAX: find it */
+			u32 size;	/* the ring's, then */
+			ktime_t at;	/* looked at then */
+			u32 fifo_r, fifo_w;	/* free running */
+			u32 fill, cap;	/* refilled to this, never more than that */
+			bool refill;
+			unsigned int skips, drops, dry;
+			s16 fifo[ABOX_REC_FIFO];
+		} side[2];		/* RDMA4, WDMA2 */
+	} rec;
 };
 
 static void abox_update(struct abox *abox, u32 reg, u32 mask, u32 val)
@@ -951,6 +1001,231 @@ static const struct snd_pcm_hardware abox_pcm_hw = {
 	.periods_max = 64,
 };
 
+/* ---- "Call Record" (struct abox_rec) ------------------------------------ */
+
+static const struct snd_pcm_hardware abox_rec_hw = {
+	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER |
+		SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.rates = SNDRV_PCM_RATE_48000,
+	.rate_min = ABOX_REC_RATE,
+	.rate_max = ABOX_REC_RATE,
+	.channels_min = 2,
+	.channels_max = 2,
+	.buffer_bytes_max = ABOX_REC_BUF,
+	.period_bytes_min = 1024,
+	.period_bytes_max = ABOX_REC_BUF / 2,
+	.periods_min = 2,
+	.periods_max = 64,
+};
+
+static bool abox_is_rec(struct snd_pcm_substream *substream)
+{
+	return snd_soc_rtd_to_cpu(snd_soc_substream_to_rtd(substream), 0)->id ==
+	       ABOX_DAI_CALL_REC;
+}
+
+static void abox_rec_side_reset(struct abox_rec_side *q)
+{
+	q->rd = U32_MAX;
+	q->size = 0;
+	q->fifo_r = q->fifo_w = 0;
+	q->refill = true;
+	q->fill = ABOX_REC_FIFO / 8;
+	q->cap = ABOX_REC_FIFO / 2;
+}
+
+static s16 abox_rec_level(s32 v, uint q8)
+{
+	return clamp_t(s32, v * (s32)min(q8, 4096u) / 256, S16_MIN, S16_MAX);
+}
+
+/* half the time ring @r takes, past @then: its position may have gone round */
+static bool abox_rec_lapped(const struct abox_call_ring *r, ktime_t then,
+			    ktime_t now)
+{
+	return ktime_after(now, ktime_add_ns(then,
+		div_u64((u64)(r->size / r->frame) * NSEC_PER_SEC,
+			2 * ABOX_REC_RATE)));
+}
+
+/* what DMA @i (0 RDMA4, 1 WDMA2) has moved since the last look, into its FIFO */
+static void abox_rec_take(struct abox *abox, struct abox_rec *rec, int i,
+			  const struct abox_call_ring *r, ktime_t now)
+{
+	struct abox_rec_side *q = &rec->side[i];
+	uint q8 = i ? READ_ONCE(rec_near_q8) : READ_ONCE(rec_far_q8);
+	u32 to = i ? r->pos : (r->pos - r->pos % r->period + r->period) % r->size;
+	u32 n;
+
+	if (q->rd >= r->size || q->size != r->size || q->rd % r->frame ||
+	    abox_rec_lapped(r, q->at, now)) {
+		if (q->rd != U32_MAX)
+			q->skips++;
+		q->rd = r->pos;
+		q->size = r->size;
+		q->fill = min(2 * r->period / r->frame, ABOX_REC_FIFO / 4u);
+		q->cap = clamp(r->size / r->frame, 2 * q->fill, ABOX_REC_FIFO / 2u);
+		if (!(rec->seen & BIT(i))) {
+			rec->seen |= BIT(i);
+			dev_info(abox->dev, "Call Record: %s ring %u bytes, period %u, %u ch, width %u\n",
+				 i ? "WDMA2" : "RDMA4", r->size, r->period,
+				 r->channels, r->width);
+		}
+	}
+	q->at = now;
+	n = (to + r->size - q->rd) % r->size;
+	if (n > r->size * 3 / 4) {	/* a lap behind: skipped, never replayed */
+		q->skips++;
+		q->rd = to;
+		n = 0;
+	}
+	for (; n >= r->frame; n -= r->frame) {
+		const u8 *f = r->mem + q->rd;
+		s32 v = abox_call_sample(f, r->width);
+
+		if (!i && r->channels > 1) {
+			s32 b = abox_call_sample(f + r->sample, r->width);
+
+			if (abs(b) > abs(v))
+				v = b;
+		}
+		q->fifo[q->fifo_w++ % ABOX_REC_FIFO] = abox_rec_level(v, q8);
+		q->rd = (q->rd + r->frame) % r->size;
+	}
+	if (q->fifo_w - q->fifo_r > q->cap) {
+		q->drops++;
+		q->fifo_r = q->fifo_w - q->fill;
+	}
+}
+
+/* the next sample of a side, or silence while its FIFO fills up again */
+static s16 abox_rec_pop(struct abox_rec_side *q)
+{
+	u32 fill = q->fifo_w - q->fifo_r;
+
+	if (q->refill) {
+		if (fill < q->fill)
+			return 0;
+		q->refill = false;
+	}
+	if (!fill) {
+		q->refill = true;
+		q->dry++;
+		return 0;
+	}
+	return q->fifo[q->fifo_r++ % ABOX_REC_FIFO];
+}
+
+static enum hrtimer_restart abox_rec_timer(struct hrtimer *t)
+{
+	struct abox_rec *rec = container_of(t, struct abox_rec, timer);
+	struct abox *abox = container_of(rec, struct abox, rec);
+	struct snd_pcm_substream *substream = READ_ONCE(rec->substream);
+	struct abox_dma *dmas[] = { &abox->rdma[ABOX_CALL_RDMA],
+				    &abox->wdma[ABOX_CALL_WDMA] };
+	struct snd_pcm_runtime *rt;
+	unsigned int buf, period;
+	ktime_t now = ktime_get();
+	u64 frames, most;
+	int i;
+
+	if (!substream)
+		return HRTIMER_NORESTART;
+	rt = substream->runtime;
+	buf = snd_pcm_lib_buffer_bytes(substream);
+	period = snd_pcm_lib_period_bytes(substream);
+
+	spin_lock(&rec->lock);
+	for (i = 0; rec->call && i < ARRAY_SIZE(dmas); i++) {
+		struct abox_call_ring r;
+
+		if (abox_call_ring(dmas[i], &r) && r.pos != U32_MAX)
+			abox_rec_take(abox, rec, i, &r, now);
+	}
+
+	frames = div_u64((u64)ktime_to_ns(ktime_sub(now, rec->last)) *
+			 ABOX_REC_RATE, NSEC_PER_SEC);
+	most = bytes_to_frames(rt, buf / 2);
+	if (frames > most) {		/* the timer stalled: start afresh */
+		frames = most;
+		rec->last = now;
+	} else {
+		rec->last = ktime_add_ns(rec->last,
+					 div_u64(frames * NSEC_PER_SEC,
+						 ABOX_REC_RATE));
+	}
+	while (frames--) {
+		s16 *f = (s16 *)(rt->dma_area + rec->pos);
+
+		f[0] = abox_rec_pop(&rec->side[1]);	/* this phone */
+		f[1] = abox_rec_pop(&rec->side[0]);	/* the other side */
+		rec->pos = (rec->pos + 4) % buf;
+		rec->acc += 4;
+	}
+	spin_unlock(&rec->lock);
+
+	if (rec->acc >= period) {
+		rec->acc %= period;
+		snd_pcm_period_elapsed(substream);
+	}
+	hrtimer_forward_now(t, ns_to_ktime(ABOX_REC_TICK_NS));
+	return HRTIMER_RESTART;
+}
+
+/* the call's DMAs run in our buffers from now on (@on), or are about to stop */
+static void abox_rec_call(struct abox *abox, bool on)
+{
+	struct abox_rec *rec = &abox->rec;
+	unsigned int skips[2], drops[2], dry[2];
+	unsigned long flags;
+	u8 seen;
+	int i;
+
+	spin_lock_irqsave(&rec->lock, flags);
+	seen = rec->seen;
+	for (i = 0; i < 2; i++) {
+		skips[i] = rec->side[i].skips;
+		drops[i] = rec->side[i].drops;
+		dry[i] = rec->side[i].dry;
+		rec->side[i].skips = rec->side[i].drops = rec->side[i].dry = 0;
+		abox_rec_side_reset(&rec->side[i]);
+	}
+	rec->seen = 0;
+	rec->call = on;
+	spin_unlock_irqrestore(&rec->lock, flags);
+	if (!on && seen)
+		dev_info(abox->dev, "Call Record: call over; laps lost %u/%u, dry %u/%u, cut back %u/%u (RDMA4/WDMA2)\n",
+			 skips[0], skips[1], dry[0], dry[1], drops[0], drops[1]);
+}
+
+static int abox_rec_trigger(struct abox *abox,
+			    struct snd_pcm_substream *substream, int cmd)
+{
+	struct abox_rec *rec = &abox->rec;
+
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+		rec->pos = 0;
+		rec->acc = 0;
+		fallthrough;
+	case SNDRV_PCM_TRIGGER_RESUME:
+		rec->last = ktime_get();
+		WRITE_ONCE(rec->substream, substream);
+		hrtimer_start(&rec->timer, ns_to_ktime(ABOX_REC_TICK_NS),
+			      HRTIMER_MODE_REL_SOFT);
+		return 0;
+	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+		/* the stream's lock is held: a running tick finds it gone */
+		hrtimer_try_to_cancel(&rec->timer);
+		WRITE_ONCE(rec->substream, NULL);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 /*
  * Keep-alive streams: while Calliope runs it owns the A-Box, the DMAs
  * included, and a call's audio never passes through ALSA. A stream opened
@@ -979,10 +1254,19 @@ static int abox_pcm_open(struct snd_soc_component *component,
 			 struct snd_pcm_substream *substream)
 {
 	struct abox *abox = snd_soc_component_get_drvdata(component);
-	struct abox_dma *dma = abox_stream_dma(abox, substream);
 	struct snd_pcm_runtime *runtime = substream->runtime;
+	struct abox_dma *dma;
 	unsigned long flags;
 	int ret = 0;
+
+	/* "Call Record": any time, nothing of the A-Box claimed */
+	if (abox_is_rec(substream)) {
+		snd_soc_set_runtime_hwparams(substream, &abox_rec_hw);
+		ret = snd_pcm_hw_constraint_step(runtime, 0,
+						 SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 16);
+		return ret < 0 ? ret : 0;
+	}
+	dma = abox_stream_dma(abox, substream);
 
 	if (dma->substream)
 		return -EBUSY;
@@ -1049,8 +1333,15 @@ static int abox_pcm_close(struct snd_soc_component *component,
 			  struct snd_pcm_substream *substream)
 {
 	struct abox *abox = snd_soc_component_get_drvdata(component);
-	struct abox_dma *dma = abox_stream_dma(abox, substream);
+	struct abox_dma *dma;
 
+	/* the runtime goes after this: no tick is left running */
+	if (abox_is_rec(substream)) {
+		hrtimer_cancel(&abox->rec.timer);
+		WRITE_ONCE(abox->rec.substream, NULL);
+		return 0;
+	}
+	dma = abox_stream_dma(abox, substream);
 	hrtimer_cancel(&dma->timer);
 	abox_pcm_unclaim(abox, dma);
 	dma->substream = NULL;
@@ -1159,10 +1450,13 @@ static int abox_pcm_hw_params(struct snd_soc_component *component,
 			      struct snd_pcm_hw_params *params)
 {
 	struct abox *abox = snd_soc_component_get_drvdata(component);
-	struct abox_dma *dma = abox_stream_dma(abox, substream);
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	unsigned int uaif = snd_soc_rtd_to_cpu(rtd, 0)->id;
+	struct abox_dma *dma;
 
+	if (abox_is_rec(substream))
+		return 0;
+	dma = abox_stream_dma(abox, substream);
 	dma->period_time = ns_to_ktime(div_u64((u64)NSEC_PER_SEC *
 					       params_period_size(params),
 					       params_rate(params)));
@@ -1195,7 +1489,11 @@ static int abox_pcm_trigger(struct snd_soc_component *component,
 			    struct snd_pcm_substream *substream, int cmd)
 {
 	struct abox *abox = snd_soc_component_get_drvdata(component);
-	struct abox_dma *dma = abox_stream_dma(abox, substream);
+	struct abox_dma *dma;
+
+	if (abox_is_rec(substream))
+		return abox_rec_trigger(abox, substream, cmd);
+	dma = abox_stream_dma(abox, substream);
 
 	if (dma->passive) {
 		switch (cmd) {
@@ -1259,9 +1557,13 @@ static snd_pcm_uframes_t abox_pcm_pointer(struct snd_soc_component *component,
 					  struct snd_pcm_substream *substream)
 {
 	struct abox *abox = snd_soc_component_get_drvdata(component);
-	struct abox_dma *dma = abox_stream_dma(abox, substream);
+	struct abox_dma *dma;
 	u32 status;
 
+	if (abox_is_rec(substream))
+		return bytes_to_frames(substream->runtime,
+				       READ_ONCE(abox->rec.pos));
+	dma = abox_stream_dma(abox, substream);
 	if (dma->passive)
 		return bytes_to_frames(substream->runtime, READ_ONCE(dma->sw_pos));
 
@@ -1284,6 +1586,12 @@ static int abox_pcm_new(struct snd_soc_component *component,
 {
 	struct abox *abox = snd_soc_component_get_drvdata(component);
 
+	/* "Call Record": only the CPU writes its buffer */
+	if (snd_soc_rtd_to_cpu(rtd, 0)->id == ABOX_DAI_CALL_REC) {
+		snd_pcm_set_managed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_VMALLOC,
+					       NULL, ABOX_REC_BUF, ABOX_REC_BUF);
+		return 0;
+	}
 	snd_pcm_set_managed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_DEV, abox->dev,
 				       SZ_64K, SZ_512K);
 	return 0;
@@ -1496,6 +1804,17 @@ static struct snd_soc_dai_driver abox_dais[] = {
 	ABOX_UAIF_DAI(1),
 	ABOX_UAIF_DAI(2),
 	ABOX_UAIF_DAI(3),
+	{
+		.name = "abox-call-rec",
+		.id = ABOX_DAI_CALL_REC,
+		.capture = {
+			.stream_name = "Call Record Capture",
+			.channels_min = 2,
+			.channels_max = 2,
+			.rates = SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+	},
 };
 
 /* ---- the call's controls ----------------------------------------------- */
@@ -3482,6 +3801,7 @@ static int abox_fw_call(struct abox *abox)
 			  readl(abox->cmu + CMU_DIV_CLK_AUD_UAIF(ABOX_CALL_UAIF_CODEC))) + 1 : 0;
 	WRITE_ONCE(fw->mic_div, fw->mic_div_normal);
 	WRITE_ONCE(fw->call_up, true);
+	abox_rec_call(abox, true);
 	dev_info(abox->dev, "Calliope: in call (UAIF1 to the amps, UAIF0 from the codec)\n");
 	return 0;
 }
@@ -3495,6 +3815,8 @@ static int abox_fw_hangup(struct abox *abox)
 	if (!fw->in_call)
 		return 0;
 	WRITE_ONCE(fw->call_up, false);
+	/* "Call Record" reads no register of the A-Box from here */
+	abox_rec_call(abox, false);
 	abox_fw_call_ports(abox, false);
 	/* the call's own divisor back ("Call Mic Clock Divider") */
 	if (fw->mic_div && fw->mic_div != fw->mic_div_normal &&
@@ -3564,6 +3886,14 @@ static void abox_fw_show_call(struct seq_file *s, struct abox *abox)
 		   READ_ONCE(fw->pointer_msg[0][1]), ABOX_CALL_WDMA,
 		   READ_ONCE(fw->pointer_msg[1][0]),
 		   READ_ONCE(fw->pointer_msg[1][1]));
+	seq_printf(s, "call record: %s, %s; FIFOs %u/%u, laps lost %u/%u, dry %u/%u, cut back %u/%u (RDMA4/WDMA2)\n",
+		   READ_ONCE(abox->rec.substream) ? "running" : "not running",
+		   READ_ONCE(abox->rec.call) ? "reading the call" : "silence",
+		   abox->rec.side[0].fifo_w - abox->rec.side[0].fifo_r,
+		   abox->rec.side[1].fifo_w - abox->rec.side[1].fifo_r,
+		   abox->rec.side[0].skips, abox->rec.side[1].skips,
+		   abox->rec.side[0].dry, abox->rec.side[1].dry,
+		   abox->rec.side[0].drops, abox->rec.side[1].drops);
 	seq_printf(s, "UAIF0 bit clock: AUDIF /%lu (mux %#x)\n",
 		   FIELD_GET(CMU_DIV_RATIO,
 			     readl(fw->cmu + CMU_DIV_CLK_AUD_UAIF(0))) + 1,
@@ -4007,6 +4337,12 @@ static int abox_probe(struct platform_device *pdev)
 		hrtimer_setup(&dma->timer, abox_dma_timer, CLOCK_MONOTONIC,
 			      HRTIMER_MODE_REL_SOFT);
 	}
+
+	spin_lock_init(&abox->rec.lock);
+	hrtimer_setup(&abox->rec.timer, abox_rec_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL_SOFT);
+	abox_rec_side_reset(&abox->rec.side[0]);
+	abox_rec_side_reset(&abox->rec.side[1]);
 
 	/* SysMMU_AUD and the Calliope firmware mode, if the DT has them */
 	ret = abox_fw_probe(abox, pdev);
