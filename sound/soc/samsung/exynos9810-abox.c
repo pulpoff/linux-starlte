@@ -1167,8 +1167,11 @@ static enum hrtimer_restart abox_rec_timer(struct hrtimer *t)
 
 	if (rec->acc >= period) {
 		rec->acc %= period;
+		/* an overrun stops the stream from in here */
 		snd_pcm_period_elapsed(substream);
 	}
+	if (!READ_ONCE(rec->substream))
+		return HRTIMER_NORESTART;
 	hrtimer_forward_now(t, ns_to_ktime(ABOX_REC_TICK_NS));
 	return HRTIMER_RESTART;
 }
@@ -1327,6 +1330,20 @@ static int abox_pcm_open(struct snd_soc_component *component,
 err:
 	abox_pcm_unclaim(abox, dma);
 	return ret;
+}
+
+/*
+ * After a stop, before the next prepare: a tick that was running as the
+ * stream stopped is over, so that a new start never finds it still running.
+ */
+static int abox_pcm_sync_stop(struct snd_soc_component *component,
+			      struct snd_pcm_substream *substream)
+{
+	struct abox *abox = snd_soc_component_get_drvdata(component);
+
+	if (abox_is_rec(substream))
+		hrtimer_cancel(&abox->rec.timer);
+	return 0;
 }
 
 static int abox_pcm_close(struct snd_soc_component *component,
@@ -1914,6 +1931,7 @@ static const struct snd_soc_component_driver abox_component = {
 	.close		= abox_pcm_close,
 	.hw_params	= abox_pcm_hw_params,
 	.trigger	= abox_pcm_trigger,
+	.sync_stop	= abox_pcm_sync_stop,
 	.pointer	= abox_pcm_pointer,
 	.pcm_new	= abox_pcm_new,
 };
