@@ -6,6 +6,8 @@
 // earpiece (stock "Receiver Left"), the bottom one the loudspeaker. UAIF0 is
 // I2S to the Cirrus CS47L93 codec's AIF1: headphones and microphones. The
 // A-Box provides the bit and frame clocks on both, as on the stock system.
+// A third link, "Call Record", is the A-Box's capture of both sides of a
+// call (exynos9810-abox's abox-call-rec), with no codec of its own.
 //
 // The codec's SYSCLK comes from its FLL1, locked to MCLK1: the PMU's
 // CLKOUT0 pad, set to the 26 MHz TCXO. It runs only while the codec is up,
@@ -67,6 +69,7 @@ static const u8 starlte_micd_levels[] = { 37, 43, 51, 60, 63 };
 enum {
 	STARLTE_LINK_SPEAKER,
 	STARLTE_LINK_CODEC,
+	STARLTE_LINK_CALL_REC,	/* the last link: at 1 without a codec */
 	STARLTE_NUM_LINKS,
 };
 
@@ -86,8 +89,11 @@ struct starlte_audio {
 
 static struct snd_soc_component *starlte_codec(struct snd_soc_card *card)
 {
+	struct starlte_audio *priv = snd_soc_card_get_drvdata(card);
 	struct snd_soc_pcm_runtime *rtd;
 
+	if (!priv->has_codec)
+		return NULL;
 	rtd = snd_soc_get_pcm_runtime(card, &card->dai_link[STARLTE_LINK_CODEC]);
 	return rtd ? snd_soc_rtd_to_codec(rtd, 0)->component : NULL;
 }
@@ -483,7 +489,8 @@ static int starlte_audio_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct device_node *np = dev->of_node;
-	struct snd_soc_dai_link *links;
+	struct snd_soc_dai_link *links, *rec;
+	struct snd_soc_dai_link_component *comp;
 	struct starlte_audio *priv;
 	struct snd_soc_card *card;
 	int ret;
@@ -550,6 +557,30 @@ static int starlte_audio_probe(struct platform_device *pdev)
 	for (int i = 0; i < card->num_links; i++)
 		links[i].dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
 				   SND_SOC_DAIFMT_CBC_CFC;
+
+	/*
+	 * "Call Record" (capture only): the A-Box's abox-call-rec DAI, both
+	 * sides of a call from Calliope's call buffers; no UAIF, so no format
+	 * and a dummy codec. PCM 2 with the codec's link (UCM's Voice Call
+	 * verb, "Capture Voice").
+	 */
+	comp = devm_kcalloc(dev, 2, sizeof(*comp), GFP_KERNEL);
+	if (!comp)
+		return -ENOMEM;
+	rec = &links[card->num_links];
+	rec->name = "Call Record";
+	rec->stream_name = "Call Record";
+	rec->capture_only = 1;
+	rec->cpus = &comp[0];
+	rec->num_cpus = 1;
+	rec->cpus->of_node = links[STARLTE_LINK_SPEAKER].cpus->of_node;
+	rec->cpus->dai_name = "abox-call-rec";
+	rec->platforms = &comp[1];
+	rec->num_platforms = 1;
+	rec->platforms->of_node = rec->cpus->of_node;
+	rec->codecs = &snd_soc_dummy_dlc;
+	rec->num_codecs = 1;
+	card->num_links++;
 
 	return devm_snd_soc_register_card(dev, card);
 }
