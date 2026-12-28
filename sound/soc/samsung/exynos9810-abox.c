@@ -387,6 +387,15 @@
 #define ABOX_CALL_UAIF_CODEC		0
 #define ABOX_CALL_UAIF_AMPS		1
 #define ABOX_CALL_NSRC			1
+/*
+ * "Call Mic Clock Divider": UAIF0's bit clock divisor during a call, from
+ * its own /16 (1.536 MHz, 48 kHz frames) down to /10 (76.8 kHz frames).
+ * The codec's AIF1 then sends its 48 kHz samples in faster frames and the
+ * call takes them for 48 kHz ones: the far end hears this phone lower
+ * (/12, 64 kHz: about five semitones), as the S10e's s10e-call-pitch.
+ */
+#define ABOX_MIC_DIV_MIN		10
+#define ABOX_MIC_DIV_MAX		16
 #define ABOX_CALL_FMT			(SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF | \
 					 SND_SOC_DAIFMT_BP_FP)
 
@@ -535,6 +544,9 @@ struct abox_fw {
 	bool in_call;
 	bool gear_ok;			/* CHANGE_GEAR answered from now on */
 	bool call_routed;		/* the call's routing set, saved below */
+	bool call_up;			/* "call" done: the ports run */
+	u32 mic_div_normal;		/* UAIF0's divisor as the call set it */
+	u32 mic_div;			/* and now ("Call Mic Clock Divider") */
 	bool aud_used;			/* let go since the AUD block powered up */
 	bool sfr_saved;			/* the A-Box as before the boot, below */
 	u32 sfr_save[ABOX_FW_SAVE_END / 4];
@@ -1486,8 +1498,99 @@ static struct snd_soc_dai_driver abox_dais[] = {
 	ABOX_UAIF_DAI(3),
 };
 
+/* ---- the call's controls ----------------------------------------------- */
+
+/* "Call Active": Calliope runs a call, its ports up (read only) */
+static int abox_call_active_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct abox *abox = snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = READ_ONCE(abox->fw.call_up);
+	return 0;
+}
+
+static int abox_call_mic_div_info(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = ABOX_MIC_DIV_MIN;
+	uinfo->value.integer.max = ABOX_MIC_DIV_MAX;
+	uinfo->value.integer.step = 1;
+	return 0;
+}
+
+/* the divisor now; outside a call the call's own, /16 */
+static int abox_call_mic_div_get(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct abox *abox = snd_soc_component_get_drvdata(component);
+	u32 div = READ_ONCE(abox->fw.mic_div);
+
+	ucontrol->value.integer.value[0] = READ_ONCE(abox->fw.call_up) && div ?
+					   div : ABOX_MIC_DIV_MAX;
+	return 0;
+}
+
+/*
+ * Only during a call, with UAIF0 at the call's /16 from this driver's
+ * own CMU_AUD set-up: -EBUSY otherwise. Hangup puts /16 back.
+ */
+static int abox_call_mic_div_put(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct abox *abox = snd_soc_component_get_drvdata(component);
+	struct abox_fw *fw = &abox->fw;
+	long v = ucontrol->value.integer.value[0];
+	int ret;
+
+	if (v < ABOX_MIC_DIV_MIN || v > ABOX_MIC_DIV_MAX)
+		return -EINVAL;
+	guard(mutex)(&fw->lock);
+	if (!fw->call_up || !fw->call_routed || abox->aud_dead ||
+	    !abox->cmu || !cmu_init || abox->bclk[ABOX_CALL_UAIF_CODEC] ||
+	    fw->mic_div_normal != ABOX_MIC_DIV_MAX)
+		return -EBUSY;
+	if (v == fw->mic_div)
+		return 0;
+	ret = abox_cmu_set_div(abox, CMU_DIV_CLK_AUD_UAIF(ABOX_CALL_UAIF_CODEC),
+			       v - 1);
+	if (ret)
+		return ret;
+	WRITE_ONCE(fw->mic_div, v);
+	dev_info(abox->dev, "call: UAIF0 /%ld, %lu Hz frames\n", v,
+		 AUDIF_RATE / v / (ABOX_CALL_WIDTH * ABOX_CALL_CHANNELS));
+	return 1;
+}
+
+static const struct snd_kcontrol_new abox_controls[] = {
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Call Active",
+		.access = SNDRV_CTL_ELEM_ACCESS_READ |
+			  SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+		.info = snd_ctl_boolean_mono_info,
+		.get = abox_call_active_get,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Call Mic Clock Divider",
+		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE |
+			  SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+		.info = abox_call_mic_div_info,
+		.get = abox_call_mic_div_get,
+		.put = abox_call_mic_div_put,
+	},
+};
+
 static const struct snd_soc_component_driver abox_component = {
 	.name		= "exynos9810-abox",
+	.controls	= abox_controls,
+	.num_controls	= ARRAY_SIZE(abox_controls),
 	.open		= abox_pcm_open,
 	.close		= abox_pcm_close,
 	.hw_params	= abox_pcm_hw_params,
@@ -3374,6 +3477,11 @@ static int abox_fw_call(struct abox *abox)
 	if (ret)
 		return ret;
 	abox_fw_call_ports(abox, true);
+	fw->mic_div_normal = abox->cmu ?
+		FIELD_GET(CMU_DIV_RATIO,
+			  readl(abox->cmu + CMU_DIV_CLK_AUD_UAIF(ABOX_CALL_UAIF_CODEC))) + 1 : 0;
+	WRITE_ONCE(fw->mic_div, fw->mic_div_normal);
+	WRITE_ONCE(fw->call_up, true);
 	dev_info(abox->dev, "Calliope: in call (UAIF1 to the amps, UAIF0 from the codec)\n");
 	return 0;
 }
@@ -3386,7 +3494,15 @@ static int abox_fw_hangup(struct abox *abox)
 
 	if (!fw->in_call)
 		return 0;
+	WRITE_ONCE(fw->call_up, false);
 	abox_fw_call_ports(abox, false);
+	/* the call's own divisor back ("Call Mic Clock Divider") */
+	if (fw->mic_div && fw->mic_div != fw->mic_div_normal &&
+	    abox_cmu_set_div(abox, CMU_DIV_CLK_AUD_UAIF(ABOX_CALL_UAIF_CODEC),
+			     fw->mic_div_normal - 1))
+		dev_err(abox->dev, "UAIF0 divider busy: /%u not put back\n",
+			fw->mic_div_normal);
+	WRITE_ONCE(fw->mic_div, 0);
 	ret = abox_fw_call_stream(abox, IPC_PCMCAPTURE, ABOX_CALL_WDMA,
 				  IOVA_WDMA_BUFFER(ABOX_CALL_WDMA), false);
 	r = abox_fw_call_stream(abox, IPC_PCMPLAYBACK, ABOX_CALL_RDMA,
