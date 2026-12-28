@@ -563,6 +563,7 @@ struct abox_fw {
 	unsigned int rx_head;
 	unsigned int tx_count, tx_retries, tx_fail;
 	unsigned int rx_count, irq_count, pointers[2];
+	u32 pointer_msg[2][2];		/* the last POINTER's channel, parameter */
 	unsigned int gear_asks, gear_answers;
 	u32 gear_req, gear_id, gear_hz;
 	atomic_t faults;
@@ -827,6 +828,97 @@ static enum hrtimer_restart abox_dma_timer(struct hrtimer *t)
 	snd_pcm_period_elapsed(dma->substream);
 	hrtimer_forward_now(t, dma->period_time);
 	return HRTIMER_RESTART;
+}
+
+/*
+ * A DMA's position from its STATUS (PROGRESS up): abox_rdma_pointer() in the
+ * downstream driver, but CNT counts 16 byte words: on the Galaxy S9 it runs
+ * 0..255 through a 4096 byte period. Taken as bytes, the position stood
+ * still for a period and then jumped, and PipeWire's rate matching, misled,
+ * played the sound at a wrong pitch and broke it up.
+ */
+static size_t abox_dma_hw_pos(u32 status, size_t period_bytes,
+			      size_t buffer_bytes)
+{
+	ssize_t bytes = buffer_bytes;
+	size_t offset = FIELD_GET(DMA_STATUS_OFFSET, status) << 4;
+	size_t count = FIELD_GET(DMA_STATUS_CNT, status) << 4;
+
+	while ((offset % period_bytes) && bytes >= 0) {
+		bytes -= period_bytes;
+		if ((bytes & offset) == offset)
+			offset = bytes;
+	}
+	return (offset + count) % buffer_bytes;
+}
+
+/*
+ * One of the call's DMAs (RDMA4, WDMA2) as Calliope runs it, read from its
+ * registers: abox_call_ring() fills it in and says whether the DMA is
+ * enabled on its buffer of ours (dma->buf, at dma->iova), with a ring that
+ * fits in it. Only read while Calliope is in a call: the AUD block is
+ * powered then.
+ */
+struct abox_call_ring {
+	u32 ctrl0, str, end, offset, status;
+	const u8 *mem;		/* our buffer, NULL: not running in it */
+	u32 size, period;	/* bytes */
+	u32 frame, sample;	/* bytes */
+	u32 width;		/* CTRL0 FORMAT's: 1 S16, 2 S24 in 32 bits, 3 S32 */
+	u32 channels;
+	bool end_incl;		/* BUF_END is the ring's last 16 bytes */
+	u32 pos;		/* bytes into the ring, U32_MAX: no position now */
+};
+
+static bool abox_call_ring(struct abox_dma *dma, struct abox_call_ring *r)
+{
+	u32 fmt, size;
+
+	r->ctrl0 = readl(dma->base + DMA_CTRL0);
+	r->str = readl(dma->base + DMA_BUF_STR);
+	r->end = readl(dma->base + DMA_BUF_END);
+	r->offset = readl(dma->base + DMA_BUF_OFFSET);
+	r->status = readl(dma->base + DMA_STATUS);
+	r->mem = NULL;
+	r->pos = U32_MAX;
+	r->end_incl = false;
+
+	fmt = FIELD_GET(DMA_CTRL0_FORMAT, r->ctrl0);
+	r->width = fmt >> 3 & 3;
+	r->sample = r->width == 1 ? 2 : 4;
+	r->channels = (fmt & 7) + 1;
+	r->frame = r->channels * r->sample;
+	r->period = r->offset & GENMASK(15, 4);
+	if (!dma->buf || !(r->ctrl0 & DMA_CTRL0_ENABLE) || r->str != dma->iova ||
+	    r->end <= r->str || !r->width || !r->period || r->period % r->frame)
+		return false;
+	/* END as this driver writes it (exclusive), or the last 16 bytes */
+	size = r->end - r->str;
+	if (size % r->period) {
+		size += 16;
+		r->end_incl = true;
+	}
+	if (size % r->period || size > dma->buf_size)
+		return false;
+	r->size = size;
+	r->mem = dma->buf;
+	if (r->status & DMA_STATUS_PROGRESS) {
+		r->pos = abox_dma_hw_pos(r->status, r->period, r->size);
+		r->pos -= r->pos % r->frame;
+	}
+	return true;
+}
+
+static s32 abox_call_sample(const u8 *p, u32 width)
+{
+	switch (width) {
+	case 1:
+		return *(const s16 *)p;
+	case 2:		/* S24 in the low three bytes */
+		return (s32)(*(const u32 *)p << 8) >> 16;
+	default:
+		return *(const s32 *)p >> 16;
+	}
 }
 
 static const struct snd_pcm_hardware abox_pcm_hw = {
@@ -1156,8 +1248,6 @@ static snd_pcm_uframes_t abox_pcm_pointer(struct snd_soc_component *component,
 {
 	struct abox *abox = snd_soc_component_get_drvdata(component);
 	struct abox_dma *dma = abox_stream_dma(abox, substream);
-	ssize_t buffer_bytes = dma->buffer_bytes;
-	size_t offset, count;
 	u32 status;
 
 	if (dma->passive)
@@ -1167,23 +1257,9 @@ static snd_pcm_uframes_t abox_pcm_pointer(struct snd_soc_component *component,
 	if (!(status & DMA_STATUS_PROGRESS) || !dma->period_bytes)
 		return 0;
 
-	/*
-	 * abox_rdma_pointer() in the downstream driver, but CNT counts 16 byte
-	 * words: on the Galaxy S9 it runs 0..255 through a 4096 byte period.
-	 * Taken as bytes, the position stood still for a period and then
-	 * jumped, and PipeWire's rate matching, misled, played the sound at
-	 * a wrong pitch and broke it up.
-	 */
-	offset = FIELD_GET(DMA_STATUS_OFFSET, status) << 4;
-	count = FIELD_GET(DMA_STATUS_CNT, status) << 4;
-	while ((offset % dma->period_bytes) && buffer_bytes >= 0) {
-		buffer_bytes -= dma->period_bytes;
-		if ((buffer_bytes & offset) == offset)
-			offset = buffer_bytes;
-	}
-
 	return bytes_to_frames(substream->runtime,
-			       (offset + count) % dma->buffer_bytes);
+			       abox_dma_hw_pos(status, dma->period_bytes,
+					       dma->buffer_bytes));
 }
 
 /*
@@ -2237,6 +2313,8 @@ static void abox_fw_rx(struct abox *abox, const u32 *m)
 	if ((id == IPC_PCMPLAYBACK || id == IPC_PCMCAPTURE) &&
 	    type == PCM_PLTDAI_POINTER) {
 		fw->pointers[id == IPC_PCMCAPTURE]++;
+		WRITE_ONCE(fw->pointer_msg[id == IPC_PCMCAPTURE][0], m[3]);
+		WRITE_ONCE(fw->pointer_msg[id == IPC_PCMCAPTURE][1], m[4]);
 		return;
 	}
 
@@ -3331,6 +3409,51 @@ static const char * const abox_fw_state_names[] = {
 	[ABOX_FW_STUCK]		= "stuck (core not confirmed off)",
 };
 
+/*
+ * The call's two DMAs as Calliope runs them, the peaks of what their
+ * buffers hold (levels only, never their content), the last POINTER
+ * message of each and UAIF0's bit clock divider. The AUD block is on.
+ */
+static void abox_fw_show_call(struct seq_file *s, struct abox *abox)
+{
+	static const char * const names[] = { "RDMA4 (downlink)", "WDMA2 (uplink)" };
+	struct abox_dma *dmas[] = { &abox->rdma[ABOX_CALL_RDMA],
+				    &abox->wdma[ABOX_CALL_WDMA] };
+	struct abox_fw *fw = &abox->fw;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(dmas); i++) {
+		struct abox_call_ring r;
+		u32 peak[2] = {}, f, c;
+
+		if (!abox_call_ring(dmas[i], &r)) {
+			seq_printf(s, "call %s: ctrl %08x buf %08x-%08x offset %08x status %08x, not running in our buffer\n",
+				   names[i], r.ctrl0, r.str, r.end, r.offset,
+				   r.status);
+			continue;
+		}
+		for (f = 0; f + r.frame <= r.size; f += r.frame)
+			for (c = 0; c < min(r.channels, 2u); c++)
+				peak[c] = max_t(u32, peak[c],
+						abs(abox_call_sample(r.mem + f + c * r.sample,
+								     r.width)));
+		seq_printf(s, "call %s: ctrl %08x buf %08x-%08x offset %08x status %08x, our ring: %u bytes%s, period %u, %u ch, width %u, at %d, peak %u/%u\n",
+			   names[i], r.ctrl0, r.str, r.end, r.offset, r.status,
+			   r.size, r.end_incl ? " (END inclusive)" : "",
+			   r.period, r.channels, r.width,
+			   r.pos == U32_MAX ? -1 : (int)r.pos, peak[0], peak[1]);
+	}
+	seq_printf(s, "call pointer messages: RDMA%u last ch %u param %#010x, WDMA%u last ch %u param %#010x\n",
+		   ABOX_CALL_RDMA, READ_ONCE(fw->pointer_msg[0][0]),
+		   READ_ONCE(fw->pointer_msg[0][1]), ABOX_CALL_WDMA,
+		   READ_ONCE(fw->pointer_msg[1][0]),
+		   READ_ONCE(fw->pointer_msg[1][1]));
+	seq_printf(s, "UAIF0 bit clock: AUDIF /%lu (mux %#x)\n",
+		   FIELD_GET(CMU_DIV_RATIO,
+			     readl(fw->cmu + CMU_DIV_CLK_AUD_UAIF(0))) + 1,
+		   readl(fw->cmu + CMU_MUX_CLK_AUD_UAIF(0)));
+}
+
 static int abox_fw_show(struct seq_file *s, void *unused)
 {
 	struct abox *abox = s->private;
@@ -3408,6 +3531,7 @@ static int abox_fw_show(struct seq_file *s, void *unused)
 	seq_printf(s, "sfr: syspower_ctrl %#x status %#x\n",
 		   readl(abox->sfr + ABOX_SYSPOWER_CTRL),
 		   readl(abox->sfr + ABOX_SYSPOWER_STATUS));
+	abox_fw_show_call(s, abox);
 	mutex_unlock(&abox->aud_mutex);
 
 log:
