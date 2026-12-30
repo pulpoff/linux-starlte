@@ -250,6 +250,8 @@ struct max77705_charger_data {
 	unsigned int		ilim_req;	/* CHGIN_LIM asked for */
 	unsigned int		ilim_shown;	/* CHGIN_LIM last logged */
 	unsigned long		rerun_at;	/* jiffies: next step up, or end of the last */
+	struct mutex		chg_lock;	/* what stops charging, and MODE's charger bit */
+	bool			inhibited;	/* by userspace: charge_behaviour */
 };
 
 #endif /* __MAX77705_CHARGER_H */
