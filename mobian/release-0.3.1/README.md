@@ -11,6 +11,15 @@ is built from the sources below. This directory holds the parts that differ from
 | U-Boot | `mobian/uboot`: `u-boot-starlte.patch` on chiffathefox/u-boot `dec4927b4ad5` (branch exynos9820), built with `build.sh` (exynos9810_defconfig). The zip's `u-boot.bin` has sha256 `635f3d3d6e7aec95d4eb3021e80cca0d6191c989765c42329b79ccec604adc9b`. |
 | The shim and the image's layout | `boot/` here: `starlte-ubshim.S` and `build-ubshim.sh` (the shim that S-Boot starts, which runs U-Boot), `starlte-fit.its` (the FIT: Image.gz, the DTB `exynos9810-starlte.dtb`), `mkboot-starlte.py` and `make-boot.sh` (the Android boot header), and `check-boot.py` (the checks of the result). |
 
+vibeos-device-starlte 0.3.1+3 (2026-12-30, through apt) keeps this `boot.img`. Its modules
+`snd-soc-exynos9810-abox.ko.zst` (sha256 `036d29fa6d2736d6968ca0d45f1325f9a23507b4eae533d66aa818e06744d948`) and
+`snd-soc-starlte-audio.ko.zst` (sha256 `03f6b0852c04250590632d1fc574c8f2e7ed74457e95236515b7e4ce66101674`) are built
+from tag `s9-0.3.1-3` (the sound code of `s9-0.3.1-2` and the six call-audio commits) with `kernel.config` and the
+initramfs here, by the same `make` as this kernel (`Image modules`, then `modules_install` with
+`INSTALL_MOD_STRIP=1`), in a tree with the boot image's code: that build's System.map is the boot image's, and its
+Image differs from the boot image's only in the build date, the build-time stamps of the initramfs's folders and
+device nodes, and the build ID (a hash of the whole kernel). The package's other 16 modules are 0.3.1+2's.
+
 The boot header and the DT table come from Samsung's stock BOOT (G960FXXUHFVG4), as S-Boot needs them. Samsung
 publishes their source in its kernel source release for the SM-G960F (opensource.samsung.com).
 

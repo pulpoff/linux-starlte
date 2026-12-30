@@ -6,7 +6,8 @@ Mainline Linux for the Samsung Galaxy S9 (SM-G960F, codename starlte, Exynos 981
 phone's own storage, with TWRP kept in the recovery partition. Most of the phone works: the display at FHD+, the
 GPU, all eight cores at stock speed with stock's thermal limits, Wi-Fi, Bluetooth, the sensors, the cameras, sound,
 charging, hardware video, HDMI over USB-C, the always-on display, NFC's chip, the RTC and light sleep; deep sleep
-is in progress. Calls have no audio yet, mobile data is not reliable, and there is no GPS. See "Features" below, and read
+is in progress. Call audio, call recording and voice masking are new (vibeos-device-starlte 0.3.1+3) and not yet
+confirmed on the phone, mobile data is not reliable, and there is no GPS. See "Features" below, and read
 "Installing it" before you try it.
 
 The tree is stable **v7.2.15** (the first commit, the same one as in
@@ -25,6 +26,11 @@ the kernel configuration and the root file system settings (see `mobian/` below)
 Releases
 ========
 
+vibeos-device-starlte 0.3.1+3 (2026-12-30, through VibeOS's apt archive; no new zip): the boot image stays the one
+below. The package's two sound modules, `snd-soc-exynos9810-abox` and `snd-soc-starlte-audio`, are built from tag
+`s9-0.3.1-3`, which is `s9-0.3.1-2` and the six call-audio commits below, with `mobian/release-0.3.1/kernel.config`
+(see its README). Its other 16 modules are 0.3.1+2's.
+
 VibeOS 0.3.1 (vibeos-0.3.1-starlte.zip, with vibeos-device-starlte 0.3.1+2): its boot image is built from tag
 `s9-0.3.1-2`, the kernel code of stage 4i12o with Night Light and panfrost's Exynos 9810 coherency quirk, and the
 release's initramfs, configuration and boot image tools in `mobian/release-0.3.1/` (see its README). Tag
@@ -32,6 +38,21 @@ release's initramfs, configuration and boot image tools in `mobian/release-0.3.1
 
 New in this version
 ===================
+
+Call audio (2026-12-30), after Night Light and the GPU's coherency, in the A-Box and sound card modules only. None of
+it has been confirmed on the phone yet:
+
+* **Call recording:** a "Call Record" capture PCM (the card's PCM 2, the A-Box's `abox-call-rec` DAI) at 48 kHz,
+  16-bit stereo, this phone's side left and the other side right, as on the Galaxy S10e and S20 FE. It reads the
+  call's own DMA buffers, which the voice firmware (Calliope) runs, and writes nothing of the A-Box; `rec_near_q8`
+  and `rec_far_q8` set each side's level.
+* **Voice masking:** "Call Active", on while a call's sound runs, and "Call Mic Clock Divider", UAIF0's bit clock
+  divider during a call (10 to 16; 16 is the call's own). A faster clock makes the other side hear this phone
+  lower, as the S10e's masking does.
+* **The voice firmware for every call:** `aud_power_cycle` (from 4i12o) powers the AUD block off and on when
+  Calliope stops, so that the next call boots it again; the new `aud_cycle_wfi` does that with the core idle in
+  WFI, a fallback for a block that does not power off. vibeos-device-starlte 0.3.1+3 turns `aud_power_cycle` on.
+* debugfs shows the call's DMAs and their levels (levels only, nothing of the content).
 
 Night Light and the GPU's coherency (2026-12-28), after 4i12o:
 
@@ -98,7 +119,7 @@ Features
 | HDMI audio | partial | the DisplayPort's own test tone plays on the TV; its sound card is not in this tree yet |
 | Always-on display | works | the panel's low power mode at 2, 10, 30 or 60 nits through an `lpm` file, as VibeOS's shell uses it on the Galaxy S10e (it needs a udev rule giving `lpm` to the video group) |
 | Media audio | partial | the loudspeaker and the earpiece (both MAX98512 amplifiers) at Samsung's media levels and both microphones work, through the A-Box's direct path; headphone playback is not checked yet (the jack's detection works) |
-| Calls | partial | the modem registers, and calls ring, answer and hang up. Call audio is in progress: the A-Box's voice firmware (Calliope) boots for a call from debugfs, with its clock set through the APM, and a call stayed up with it; the earpiece and microphone routing is written but not finished |
+| Calls | partial | the modem registers, and calls ring, answer and hang up. Call audio is in testing (vibeos-device-starlte 0.3.1+3, not yet confirmed on the phone): the A-Box's voice firmware (Calliope) boots for each call, with its clock set through the APM and the AUD block power-cycled after it (`aud_power_cycle`), and VibeOS's UCM Voice Call verb routes the earpiece and the microphone; calls can be recorded ("Call Record") and the voice masked ("Call Mic Clock Divider") |
 | Mobile data | partial | the LTE session comes up and DNS works, but traffic stalls after the first exchange (under investigation) |
 | Modem | works | the Shannon CP boots by itself at boot and registers on LTE (the `exynos9810-cp` module, booted by VibeOS's modem service, which is not in this repository) |
 | NFC | works (the chip) | the S3NRN82 powers up and down as `nfc0`; no tag read yet |
